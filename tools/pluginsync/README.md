@@ -10,23 +10,37 @@ Gestionnaire de plug-ins audio (AU, VST3, VST, CLAP, AAX) pour **deux Mac (ou pl
 
 Pas d'abonnement, pas de compte, pas de serveur. Un seul fichier Python sans dépendance, et le dossier iCloud Drive sert de point de synchro.
 
-## Installation
+## Installation : l'app PluginSync
 
-**Sur le premier Mac**, dans le Terminal :
+PluginSync est une app Mac : elle a sa propre fenêtre, une icône dans le Dock, et on la trouve avec Spotlight ou le Launchpad. Ses données sont dans `iCloud Drive/PluginSync/`. Il suffit d'installer l'app sur chacun de tes deux Mac.
+
+**Option A : la construire sur ton Mac (recommandé, aucun avertissement de sécurité)**
 
 ```bash
-python3 pluginsync.py setup
+git clone https://github.com/francoisadrs/Personal.git
 ```
 
-> La première fois, macOS peut proposer d'installer les « outils de ligne de commande » pour `python3` : accepte.
+```bash
+Personal/tools/pluginsync/app/build-app.sh
+```
 
-Cela crée `iCloud Drive/PluginSync/` avec une copie du script et un fichier **`PluginSync.command`**.
+Le script compile l'app (Apple Silicon et Intel), l'installe dans **Applications** et l'ouvre. S'il manque les « outils de ligne de commande » d'Apple (gratuits), il lance leur installation : relance-le ensuite.
 
-**Sur le second Mac :** ouvre `iCloud Drive/PluginSync` dans le Finder et **double-clique sur `PluginSync.command`**. C'est tout. Ce Mac se déclare tout seul.
+**Option B : télécharger l'app compilée**
 
-Ensuite, sur l'un ou l'autre Mac : double-clic sur `PluginSync.command`. L'interface s'ouvre dans le navigateur.
+Sur GitHub : onglet **Actions** → **PluginSync app** → dernière exécution → artefact **PluginSync-app**. Dézippe-le, glisse **PluginSync** dans Applications, puis :
 
-> Tu utilises Dropbox ou Google Drive plutôt qu'iCloud ? `python3 pluginsync.py setup --sync-dir ~/Dropbox/PluginSync`
+```bash
+xattr -dr com.apple.quarantine /Applications/PluginSync.app
+```
+
+Cette commande est nécessaire parce que l'app n'est pas signée par un compte développeur Apple. Sans elle, va dans **Réglages Système → Confidentialité et sécurité → Ouvrir quand même**.
+
+> L'app utilise le Python d'Apple, fourni avec les outils de ligne de commande. Si ces outils manquent, l'app le détecte et propose de les installer.
+
+**Sans l'app (toujours possible) :** `python3 pluginsync.py setup` crée aussi un `PluginSync.command` à double-cliquer, et l'interface s'ouvre alors dans le navigateur. Les deux façons de faire partagent les mêmes données.
+
+> Tu utilises Dropbox ou Google Drive plutôt qu'iCloud ? `python3 pluginsync.py setup --sync-dir ~/Dropbox/PluginSync`, une fois par Mac : l'app suivra ce réglage.
 
 ## Utilisation
 
@@ -38,6 +52,7 @@ Ensuite, sur l'un ou l'autre Mac : double-clic sur `PluginSync.command`. L'inter
 | Avoir un plug-in sur l'autre Mac | **Installer là-bas**, puis **Source…** pour coller la page de téléchargement de l'éditeur, ou **Partager le bundle** s'il est gratuit ou sans activation |
 | Garder volontairement une différence | **Ignorer** |
 | Que Logic voie les changements | Relancer Logic. En cas de souci, cliquer **Vider le cache AU**. |
+| Rescanner / rechercher | **⌘R** / **⌘F** dans l'app |
 
 Une demande « installer » sans bundle partagé reste en attente : tu lances l'installeur de l'éditeur et elle disparaît toute seule au scan suivant.
 
@@ -71,8 +86,22 @@ iCloud Drive/PluginSync/
 
 - Les plug-ins sous licence (iLok, Native Access, compte éditeur…) s'installent avec l'installeur de l'éditeur. PluginSync garde le lien, mais ne contourne pas l'activation.
 - La désinstallation retire les **bundles**. Les banques de sons, presets et fichiers de licence installés ailleurs par l'éditeur restent en place : utilise l'éventuel désinstalleur de l'éditeur pour un nettoyage complet.
-- Le premier « Désinstaller » déclenche une demande macOS du type « Terminal souhaite contrôler Finder » : accepte-la, c'est ce qui permet d'utiliser la Corbeille.
+- La désinstallation utilise directement la Corbeille de macOS. Si un plug-in système résiste (droits), PluginSync passe par le Finder : macOS demande alors une fois l'autorisation de « contrôler Finder », puis ton mot de passe.
 - Les bundles partagés s'installent dans `~/Library/Audio/Plug-Ins` (sans mot de passe admin).
+
+## Architecture de l'app
+
+```
+tools/pluginsync/
+├── pluginsync.py        moteur (scan, synchro iCloud, désinstallation, interface)
+└── app/
+    ├── main.swift       fenêtre Mac native (AppKit + WebKit) qui lance le moteur embarqué
+    ├── Info.plist
+    ├── icon.png         icône (générée par make_icon.py)
+    └── build-app.sh     compile, assemble, signe (ad hoc) et installe PluginSync.app
+```
+
+L'app lance `pluginsync.py` en arrière-plan et affiche son interface dans sa fenêtre. Quand l'app quitte, ou si elle plante, le moteur s'arrête aussi. À chaque push, la CI GitHub (`.github/workflows/pluginsync-app.yml`) compile l'app sur un vrai Mac et vérifie trois choses : le moteur démarre, il s'arrête avec l'app, et la mise à la Corbeille fonctionne.
 
 ## Tests
 

@@ -52,7 +52,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 
@@ -523,6 +523,18 @@ def _check_removable(ctx: Ctx, path: str):
     raise PluginSyncError(f"Refusé : {path} est hors des dossiers de plug-ins.")
 
 
+JXA_TRASH = """
+ObjC.import('Foundation');
+function run(argv) {
+  var fm = $.NSFileManager.defaultManager;
+  for (var i = 0; i < argv.length; i++) {
+    fm.trashItemAtURLResultingItemURLError($.NSURL.fileURLWithPath(argv[i]), null, null);
+  }
+  return '';
+}
+"""
+
+
 def move_to_trash(ctx: Ctx, paths):
     for p in paths:
         _check_removable(ctx, p)
@@ -538,6 +550,14 @@ def move_to_trash(ctx: Ctx, paths):
         return
     if not IS_MAC:
         raise PluginSyncError("Corbeille indisponible hors macOS (définis PLUGINSYNC_TRASH).")
+    # 1) Corbeille native (NSFileManager) : aucune autorisation demandée, suffit pour
+    #    ~/Library et pour /Library quand l'utilisateur est admin du Mac.
+    subprocess.run(["osascript", "-l", "JavaScript", "-e", JXA_TRASH] + list(paths),
+                   capture_output=True, text=True)
+    paths = [p for p in paths if os.path.lexists(p)]
+    if not paths:
+        return
+    # 2) Sinon, via le Finder, qui demande le mot de passe administrateur si besoin.
     script = [
         "on run argv",
         "repeat with p in argv",
@@ -792,7 +812,7 @@ def make_server(ctx: Ctx, store: Store, port=0):
         def do_GET(self):
             if not self._host_ok():
                 return self._send(403, {"error": "Hôte refusé"})
-            if self.path in ("/", "/index.html"):
+            if self.path.split("?", 1)[0] in ("/", "/index.html"):
                 return self._send(200, UI_HTML.replace("__TOKEN__", token), "text/html; charset=utf-8")
             if self.path == "/api/state":
                 if not self._token_ok():
@@ -836,13 +856,29 @@ def make_server(ctx: Ctx, store: Store, port=0):
     return httpd, token
 
 
-def serve(ctx: Ctx, store: Store, port=0, open_browser=True):
+def _exit_with_parent():
+    """Lancé par PluginSync.app : s'arrête si l'app disparaît (même en cas de plantage)."""
+    ppid = os.getppid()
+
+    def watch():
+        while True:
+            time.sleep(2)
+            if os.getppid() != ppid:
+                os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def serve(ctx: Ctx, store: Store, port=0, open_browser=True, exit_with_parent=False):
+    if exit_with_parent:
+        _exit_with_parent()
     sync(ctx, store)
     httpd, _ = make_server(ctx, store, port)
     url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    # Ligne lue par PluginSync.app pour savoir quoi afficher.
+    print(f"PLUGINSYNC_READY {url}", flush=True)
     print(f"PluginSync {VERSION} — {ctx.machine_name}")
     print(f"Interface : {url}")
-    print("Laisse cette fenêtre ouverte ; ferme-la (ou bouton « Quitter ») pour arrêter.")
+    print("Laisse cette fenêtre ouverte ; ferme-la (ou bouton « Quitter ») pour arrêter.", flush=True)
     if open_browser:
         threading.Timer(0.4, lambda: open_target(url) if IS_MAC else webbrowser.open(url)).start()
     try:
@@ -992,6 +1028,7 @@ def main(argv=None):
     ui = sub.add_parser("ui", help="ouvre l'interface dans le navigateur (défaut)")
     ui.add_argument("--port", type=int, default=0)
     ui.add_argument("--no-browser", action="store_true")
+    ui.add_argument("--exit-with-parent", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     try:
@@ -1012,7 +1049,8 @@ def main(argv=None):
         elif cmd == "share":
             cmd_share(ctx, store, args)
         else:
-            serve(ctx, store, getattr(args, "port", 0), not getattr(args, "no_browser", False))
+            serve(ctx, store, getattr(args, "port", 0), not getattr(args, "no_browser", False),
+                  getattr(args, "exit_with_parent", False))
     except PluginSyncError as e:
         print(f"✗ {e}", file=sys.stderr)
         return 1
@@ -1104,6 +1142,7 @@ dialog h3{margin-top:0}
 <dialog id="dlg"><div id="dlg-body"></div><div class="row" style="justify-content:flex-end;margin-top:14px"><button onclick="dlg.close()">Fermer</button></div></dialog>
 <script>
 const TOKEN="__TOKEN__";
+const IN_APP=new URLSearchParams(location.search).has("app");
 let S=null, filter="diff", query="";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1168,7 +1207,7 @@ function render(){
   const ms=S.machines;
   $("#sub").textContent="v"+S.version+" · dossier : "+S.sync_dir;
   $("#machines").innerHTML=ms.map(m=>`<div class="mcard ${m.machine_id===S.me?"me":""}"><div class="mname">${esc(m.machine_name)}${m.machine_id===S.me?'<span class="tag">CE MAC</span>':""}</div><div class="msub">${m.count} plug-ins · scanné ${ago(m.scanned_at)}</div></div>`).join("")
-    +(ms.length<2?`<div class="mcard hint">Un seul Mac pour l'instant. Sur l'autre Mac, ouvre le dossier synchronisé dans le Finder et double-clique sur <b>PluginSync.command</b>.</div>`:"");
+    +(ms.length<2?`<div class="mcard hint">Un seul Mac pour l'instant. Installe l'app <b>PluginSync</b> sur ton autre Mac et ouvre-la : il apparaîtra ici.</div>`:"");
 
   const G=groups();
   $("#chips").innerHTML=Object.entries(G).map(([k,g])=>`<button class="${k===filter?"on":""}" data-filter="${k}">${g.label} · ${g.items.length}</button>`).join("");
@@ -1258,7 +1297,8 @@ async function applyPending(){
 $("#q").addEventListener("input",e=>{query=e.target.value;render()});
 $("#b-scan").onclick=()=>act("scan",{},"Scan terminé.");
 $("#b-au").onclick=()=>act("reset_au",{},"Cache AU vidé : relance Logic pour revalider les plug-ins.");
-$("#b-quit").onclick=async()=>{await api("/api/quit",{}).catch(()=>{});document.body.innerHTML='<div class="empty">PluginSync est arrêté. Tu peux fermer cet onglet.</div>'};
+if(IN_APP) $("#b-quit").remove();  // dans l'app : ⌘Q
+else $("#b-quit").onclick=async()=>{await api("/api/quit",{}).catch(()=>{});document.body.innerHTML='<div class="empty">PluginSync est arrêté. Tu peux fermer cet onglet.</div>'};
 api("/api/state").then(s=>{S=s;if(!groups().diff.items.length)filter="all";render()}).catch(e=>toast(e.message,true));
 </script>
 </body></html>

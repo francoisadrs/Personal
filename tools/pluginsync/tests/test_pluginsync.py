@@ -203,5 +203,32 @@ class TwoMacs(unittest.TestCase):
             httpd.server_close()
 
 
+class AppLaunchContract(unittest.TestCase):
+    """Ce que PluginSync.app attend du moteur : ligne READY, page servie avec ?app=1."""
+
+    def test_ui_prints_ready_line_and_serves_app_page(self):
+        import os
+        import subprocess
+        import sys
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            env = dict(os.environ, PLUGINSYNC_HOME=str(tmp / "cfg"), PLUGINSYNC_DIR=str(tmp / "sync"),
+                       PLUGINSYNC_SCAN_ROOTS=str(tmp / "none"), PYTHONUTF8="1")
+            proc = subprocess.Popen([sys.executable, "-u", str(HERE.parent / "pluginsync.py"), "ui",
+                                     "--no-browser", "--exit-with-parent"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True)
+            try:
+                line = proc.stdout.readline().strip()
+                self.assertTrue(line.startswith("PLUGINSYNC_READY http://127.0.0.1:"), line)
+                url = line.split(" ", 1)[1]
+                html = urllib.request.urlopen(url + "?app=1").read().decode()
+                self.assertIn("IN_APP", html)
+            finally:
+                proc.terminate()
+                proc.wait(5)
+        finally:
+            shutil.rmtree(tmp)
+
+
 if __name__ == "__main__":
     unittest.main()
