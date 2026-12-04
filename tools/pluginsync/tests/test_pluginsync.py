@@ -190,6 +190,51 @@ class TwoMacs(unittest.TestCase):
             ps.align_local(self.b.ctx, self.b.store)
         self.assertEqual(sorted(ps.scan(self.b.ctx.scan_roots)), before)
 
+    def test_format_policy_and_drop(self):
+        # Studio : Pro-Q 3 en AU + VST3 + VST2 + AAX ; « Old Synth » n'existe qu'en VST2.
+        make_bundle(self.a.system, "VST", "FabFilter Pro-Q 3.vst", "3.21", "com.fabfilter.Pro-Q.vst.3")
+        aax_root = self.a.base / "Avid"
+        self.a.ctx.scan_roots.append(aax_root)
+        make_bundle(aax_root, "", "FabFilter Pro-Q 3.aaxplugin", "3.21", "com.fabfilter.Pro-Q.aax.3")
+        make_bundle(self.a.system, "VST", "Old Synth.vst", "1.0", "com.oldco.synth")
+        ps.sync(self.a.ctx, self.a.store)
+        self.assertEqual(self.a.plugin("fabfilterproq3")["on"]["idstudio"]["formats"], ["AU", "VST3", "VST", "AAX"])
+        self.assertEqual(self.a.plugin("fabfilterproq3")["drop"], {})
+        # Règle commune posée depuis le MacBook : plus de VST2 ni d'AAX.
+        ps.set_format_policy(self.b.ctx, self.b.store, ["AAX", "VST"])
+        st = self.a.state()
+        self.assertEqual(st["unwanted_formats"], ["VST", "AAX"])
+        q = self.a.plugin("fabfilterproq3")
+        self.assertEqual(q["drop"], {"idstudio": ["VST", "AAX"]})
+        self.assertEqual(q["status"], "formats")  # AU+VST3 vs AU (les formats inutiles ne comptent pas)
+        old = self.a.plugin("oldsynth")
+        self.assertEqual(old["drop"], {})  # dernier format : jamais retiré
+        self.assertEqual(old["on"]["idstudio"]["kept_unwanted"], "VST")
+        rep = ps.drop_formats_local(self.a.ctx, self.a.store)
+        self.assertEqual(rep["count"], 2)
+        self.assertEqual(self.a.plugin("fabfilterproq3")["on"]["idstudio"]["formats"], ["AU", "VST3"])
+        self.assertIn("oldsynth", ps.scan(self.a.ctx.scan_roots))
+        with self.assertRaises(ps.PluginSyncError):
+            ps.set_format_policy(self.a.ctx, self.a.store, ps.FORMAT_ORDER)
+
+    def test_remote_single_format_request(self):
+        # Depuis le MacBook : « retire le VST3 de Pro-Q 3 sur le Studio ».
+        ps.request(self.b.ctx, self.b.store, "fabfilterproq3", "idstudio", "absent", fmt="VST3")
+        p = self.a.plugin("fabfilterproq3")
+        self.assertEqual(p["fpending"], {"idstudio": ["VST3"]})
+        self.assertEqual(p["drop"], {"idstudio": ["VST3"]})
+        self.assertEqual(p["pending"], {})  # ce n'est PAS une désinstallation complète
+        with self.assertRaises(ps.PluginSyncError):
+            ps.request(self.b.ctx, self.b.store, "fabfilterproq3", "idstudio", "present", fmt="VST3")
+        ps.drop_formats_local(self.a.ctx, self.a.store)
+        p = self.a.plugin("fabfilterproq3")
+        self.assertEqual(p["on"]["idstudio"]["formats"], ["AU"])
+        self.assertEqual((p["fpending"], p["drop"]), ({}, {}))  # demande close
+        # Réinstaller le VST3 plus tard ne le fait pas re-supprimer.
+        make_bundle(self.a.system, "VST3", "FabFilter Pro-Q 3.vst3", "3.21", "com.fabfilter.Pro-Q.vst3.3")
+        ps.sync(self.a.ctx, self.a.store)
+        self.assertEqual(self.a.plugin("fabfilterproq3")["drop"], {})
+
     def test_local_uninstall_single_format(self):
         ps.uninstall_local(self.a.ctx, self.a.store, "fabfilterproq3", ["VST3"])
         self.assertEqual(self.a.plugin("fabfilterproq3")["on"]["idstudio"]["formats"], ["AU"])

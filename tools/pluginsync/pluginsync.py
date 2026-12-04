@@ -52,7 +52,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 
@@ -405,11 +405,14 @@ class Store:
 
 def resolve(events):
     """Relit le journal -> (demandes actives, ignorés, sources, noms connus, Mac maître)."""
-    wants, done, ignore, source, names = {}, set(), {}, {}, {}
-    master = ""
+    wants, fwants, done, ignore, source, names = {}, {}, set(), {}, {}, {}
+    master, unwanted = "", []
     for e in events:
         if e.get("type") == "role":  # le dernier choix l'emporte, quel que soit le Mac qui l'a fait
             master = e.get("master") or ""
+            continue
+        if e.get("type") == "format_policy":  # formats à retirer partout (ex. VST, AAX)
+            unwanted = [f for f in e.get("unwanted") or [] if f in FORMAT_ORDER]
             continue
         p = e.get("plugin")
         if not p:
@@ -417,7 +420,9 @@ def resolve(events):
         if e.get("name"):
             names[p] = (e["name"], e.get("vendor", ""))
         t = e.get("type")
-        if t == "want":
+        if t == "want" and e.get("format"):  # retirer un seul format sur un Mac
+            fwants[(p, e.get("target"), e["format"])] = e
+        elif t == "want":
             wants[(p, e.get("target"))] = e
         elif t == "done":
             done.add(e.get("ref"))
@@ -427,7 +432,8 @@ def resolve(events):
             source[p] = e.get("url") or ""
     active = {k: e for k, e in wants.items()
               if e.get("state") in ("present", "absent") and e["id"] not in done}
-    return active, ignore, source, names, master
+    active_f = {k: e for k, e in fwants.items() if e.get("state") == "absent" and e["id"] not in done}
+    return active, ignore, source, names, master, active_f, unwanted
 
 
 # ----------------------------------------------------------------------------
@@ -447,16 +453,20 @@ def sync(ctx: Ctx, store: Store) -> dict:
         "plugins": plugins,
     }
     store.write_inventory(ctx, inv)
-    active = resolve(store.load_events())[0]
+    r = resolve(store.load_events())
+    active, active_f = r[0], r[5]
     for (p, target), e in active.items():
         if target == ctx.machine_id and (e["state"] == "present") == (p in plugins):
+            store.append_event(ctx, {"type": "done", "plugin": p, "target": target, "ref": e["id"]})
+    for (p, target, fmt), e in active_f.items():
+        if target == ctx.machine_id and (p not in plugins or fmt not in plugins[p]["formats"]):
             store.append_event(ctx, {"type": "done", "plugin": p, "target": target, "ref": e["id"]})
     return inv
 
 
 def build_state(ctx: Ctx, store: Store) -> dict:
     invs = store.load_inventories()
-    active, ignore, source, names, master = resolve(store.load_events())
+    active, ignore, source, names, master, active_f, unwanted = resolve(store.load_events())
     shared = store.list_shared()
     if master not in invs:
         master = ""  # Mac maître inconnu (ancien Mac oublié…) : pas de maître
@@ -507,7 +517,7 @@ def build_state(ctx: Ctx, store: Store) -> dict:
             status = "partial"
         elif len({norm_version(on[m]["version"]) for m in present_on}) > 1:
             status = "version"
-        elif len({tuple(on[m]["formats"]) for m in present_on}) > 1:
+        elif len({tuple(f for f in on[m]["formats"] if f not in unwanted) for m in present_on}) > 1:
             status = "formats"
         else:
             status = "same"
@@ -528,10 +538,31 @@ def build_state(ctx: Ctx, store: Store) -> dict:
                 elif ref and mine and vkey(ref["version"]) > vkey(mine["version"]):
                     align[mid] = "update"
 
+        # Formats à retirer, par Mac : règle commune (formats inutiles) + demandes ponctuelles.
+        # Jamais le dernier format d'un plug-in : on garde alors le premier dans l'ordre
+        # AU > VST3 > VST > CLAP > AAX, et on le signale.
+        drop, fpending = {}, {}
+        for mid in mids:
+            o = on.get(mid)
+            if not o:
+                continue
+            fm = o["formats"]
+            req = [f for f in fm if (k, mid, f) in active_f]
+            if req:
+                fpending[mid] = req
+            pol = [] if ignore.get(k, False) else [f for f in fm if f in unwanted]
+            d = [f for f in fm if f in req or f in pol]
+            if d and len(d) == len(fm):
+                d = d[1:]
+                o["kept_unwanted"] = fm[0]
+            if d:
+                drop[mid] = d
+
         sh = shared.get(k)
         plugins.append({
             "key": k, "name": name, "vendor": vendor, "status": status,
             "on": on, "wants": wants, "pending": pending, "align": align,
+            "drop": drop, "fpending": fpending,
             "ignored": ignore.get(k, False), "source": source.get(k, ""),
             "shared": ({"version": sh.get("version", ""),
                         "formats": sorted(sh.get("formats", {}), key=FORMAT_ORDER.index),
@@ -555,6 +586,7 @@ def build_state(ctx: Ctx, store: Store) -> dict:
         "version": VERSION,
         "me": ctx.machine_id,
         "master": master,
+        "unwanted_formats": unwanted,
         "sync_dir": str(ctx.sync_dir),
         "machines": [{"machine_id": m["machine_id"], "machine_name": m.get("machine_name", "?"),
                       "scanned_at": m.get("scanned_at", ""), "count": len(m.get("plugins", {}))}
@@ -756,6 +788,36 @@ def set_master(ctx: Ctx, store: Store, machine_id):
     return store.append_event(ctx, {"type": "role", "master": machine_id or ""})
 
 
+def set_format_policy(ctx: Ctx, store: Store, unwanted) -> dict:
+    """Formats à retirer sur tous les Macs (ex. ["VST", "AAX"]) ; [] = tout garder."""
+    unwanted = [f for f in FORMAT_ORDER if f in set(unwanted or [])]
+    if len(unwanted) == len(FORMAT_ORDER):
+        raise PluginSyncError("Garde au moins un format.")
+    return store.append_event(ctx, {"type": "format_policy", "unwanted": unwanted})
+
+
+def drop_formats_local(ctx: Ctx, store: Store, keys=None) -> dict:
+    """Met à la Corbeille, sur CE Mac, les bundles des formats à retirer (en une seule fois)."""
+    sync(ctx, store)
+    state = build_state(ctx, store)
+    local = scan(ctx.scan_roots)
+    paths, removed = [], []
+    for p in state["plugins"]:
+        fmts = p["drop"].get(ctx.machine_id)
+        if not fmts or (keys is not None and p["key"] not in keys):
+            continue
+        pl = local.get(p["key"])
+        if not pl or not set(pl["formats"]) - set(fmts):  # garde-fou : jamais le dernier format
+            continue
+        for f in fmts:
+            paths += pl["formats"].get(f, {}).get("paths", [])
+        removed.append(f"{p['name']} ({', '.join(fmts)})")
+    if paths:
+        move_to_trash(ctx, paths)
+    sync(ctx, store)
+    return {"removed": removed, "count": len(paths)}
+
+
 def align_local(ctx: Ctx, store: Store, keys=None) -> dict:
     """Aligne CE Mac sur le maître : installe ce qui manque, retire ce qui est en trop.
 
@@ -795,13 +857,17 @@ def align_local(ctx: Ctx, store: Store, keys=None) -> dict:
     return report
 
 
-def request(ctx: Ctx, store: Store, key: str, target: str, state, name="", vendor=""):
+def request(ctx: Ctx, store: Store, key: str, target: str, state, name="", vendor="", fmt=None):
     if state not in ("present", "absent", None):
         raise PluginSyncError("État demandé invalide.")
     if target not in store.load_inventories():
         raise PluginSyncError("Mac inconnu.")
-    return store.append_event(ctx, {"type": "want", "plugin": key, "target": target,
-                                    "state": state, "name": name, "vendor": vendor})
+    e = {"type": "want", "plugin": key, "target": target, "state": state, "name": name, "vendor": vendor}
+    if fmt:
+        if fmt not in FORMAT_ORDER or state == "present":
+            raise PluginSyncError("Seul le retrait d'un format peut être demandé.")
+        e["format"] = fmt
+    return store.append_event(ctx, e)
 
 
 def open_target(target: str, reveal=False):
@@ -836,7 +902,8 @@ def make_server(ctx: Ctx, store: Store, port=0):
     def a_want(b):
         st = build_state(ctx, store)
         p = find(st, b.get("plugin"))
-        return request(ctx, store, p["key"], b.get("target"), b.get("state"), p["name"], p["vendor"])
+        return request(ctx, store, p["key"], b.get("target"), b.get("state"), p["name"], p["vendor"],
+                       b.get("format"))
 
     def a_ignore(b):
         return store.append_event(ctx, {"type": "ignore", "plugin": b["plugin"],
@@ -861,6 +928,13 @@ def make_server(ctx: Ctx, store: Store, port=0):
         d = store.bundles / b["plugin"]
         if d.is_dir() and d.parent == store.bundles:
             shutil.rmtree(d)
+
+    def a_formats(b):
+        return set_format_policy(ctx, store, b.get("unwanted"))
+
+    def a_drop_formats(b):
+        keys = b.get("plugins")
+        return drop_formats_local(ctx, store, set(keys) if isinstance(keys, list) else None)
 
     def a_master(b):
         return set_master(ctx, store, b.get("machine"))
@@ -892,7 +966,8 @@ def make_server(ctx: Ctx, store: Store, port=0):
     actions = {
         "scan": a_scan, "want": a_want, "ignore": a_ignore, "source": a_source,
         "uninstall": a_uninstall, "install": a_install, "share": a_share,
-        "unshare": a_unshare, "apply": a_apply, "master": a_master, "align": a_align, "open_source": a_open_source,
+        "unshare": a_unshare, "apply": a_apply, "master": a_master, "align": a_align,
+        "formats": a_formats, "drop_formats": a_drop_formats, "open_source": a_open_source,
         "reveal": a_reveal, "reset_au": a_reset_au,
     }
 
@@ -1163,6 +1238,34 @@ def cmd_align(ctx: Ctx, store: Store, args):
         print(f"✗ {e}")
 
 
+def cmd_formats(ctx: Ctx, store: Store, args):
+    sync(ctx, store)
+    if args.none:
+        set_format_policy(ctx, store, [])
+    elif args.unwanted:
+        set_format_policy(ctx, store, args.unwanted)
+    st = build_state(ctx, store)
+    uw = st["unwanted_formats"]
+    print("Formats à retirer partout : " + (", ".join(uw) if uw else "aucun (tout est gardé)"))
+    todo = [(p, p["drop"][ctx.machine_id]) for p in st["plugins"] if ctx.machine_id in p["drop"]]
+    kept = [p for p in st["plugins"] if (p["on"].get(ctx.machine_id) or {}).get("kept_unwanted")]
+    for p, f in todo:
+        print(f"  − {p['name']} : {', '.join(f)}")
+    for p in kept:
+        print(f"  = {p['name']} : seul format disponible ({p['on'][ctx.machine_id]['kept_unwanted']}), conservé")
+    if not todo:
+        print("Rien à retirer sur ce Mac.")
+        return
+    if not args.apply:
+        print("Pour les mettre à la Corbeille : pluginsync.py formats --apply")
+        return
+    if not args.yes and input(f"Retirer {len(todo)} format(s) de ce Mac ? [o/N] ").strip().lower() not in ("o", "oui", "y", "yes"):
+        print("Annulé.")
+        return
+    rep = drop_formats_local(ctx, store)
+    print(f"✓ {rep['count']} bundle(s) à la Corbeille.")
+
+
 def cmd_share(ctx: Ctx, store: Store, args):
     sync(ctx, store)
     p = _find_key(ctx, store, args.name)
@@ -1188,6 +1291,11 @@ def main(argv=None):
     u.add_argument("--yes", "-y", action="store_true")
     a = sub.add_parser("apply", help="exécute les demandes en attente pour ce Mac")
     a.add_argument("--yes", "-y", action="store_true")
+    fo = sub.add_parser("formats", help="formats à retirer partout (ex. VST AAX) et retrait sur ce Mac")
+    fo.add_argument("--unwanted", nargs="+", choices=FORMAT_ORDER, help="formats à retirer sur tous les Macs")
+    fo.add_argument("--none", action="store_true", help="tout garder")
+    fo.add_argument("--apply", action="store_true", help="retire maintenant ces formats de ce Mac")
+    fo.add_argument("--yes", "-y", action="store_true")
     ms = sub.add_parser("master", help="affiche ou choisit le Mac maître (référence)")
     ms.add_argument("machine", nargs="?", help="nom du Mac, « moi », ou « aucun »")
     al = sub.add_parser("align", help="aligne ce Mac sur le Mac maître")
@@ -1215,6 +1323,8 @@ def main(argv=None):
             cmd_uninstall(ctx, store, args)
         elif cmd == "apply":
             cmd_apply(ctx, store, args)
+        elif cmd == "formats":
+            cmd_formats(ctx, store, args)
         elif cmd == "master":
             cmd_master(ctx, store, args)
         elif cmd == "align":
@@ -1261,6 +1371,11 @@ h1 small{font-weight:400;color:var(--muted);font-size:12px}
 .banner.info{background:var(--card);border-color:var(--line)}
 .checks{list-style:none;padding-left:2px!important}.checks li{margin:3px 0}.checks label{cursor:pointer}
 .checks input{margin-right:6px;vertical-align:-1px}
+.fmt.drop{text-decoration:line-through;color:var(--bad);background:rgba(192,57,43,.12)}
+.fx{border:none;background:none;padding:0 0 0 3px;margin:0;font-size:11px;line-height:1;color:var(--muted);cursor:pointer;border-radius:0}
+.fx:hover{color:var(--bad)}
+.fopt{display:block;margin:9px 0;cursor:pointer}.fopt input{margin-right:7px}
+details summary{cursor:pointer;color:var(--accent);font-size:12.5px;margin:6px 0}
 .mname{font-weight:600}.msub{color:var(--muted);font-size:12px}
 .tag{font-size:10.5px;font-weight:600;color:var(--accent);border:1px solid var(--accent);border-radius:20px;padding:0 6px;margin-left:4px;vertical-align:1px}
 button{font:inherit;font-size:12.5px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:7px;padding:4px 10px;cursor:pointer}
@@ -1313,6 +1428,7 @@ dialog h3{margin-top:0}
     <input type="search" id="q" placeholder="Rechercher un plug-in ou un éditeur…">
     <select id="vendor" title="Filtrer par éditeur"></select>
     <div class="spacer"></div>
+    <button id="b-formats" title="Formats de plug-ins à garder sur tous tes Macs">Formats…</button>
     <button id="b-scan">Rescanner</button>
     <button id="b-au" title="Force macOS/Logic à revalider les Audio Units">Vider le cache AU</button>
     <button id="b-quit">Quitter</button>
@@ -1327,7 +1443,7 @@ dialog h3{margin-top:0}
 <script>
 const TOKEN="__TOKEN__";
 const IN_APP=new URLSearchParams(location.search).has("app");
-let S=null, filter="diff", query="", vendor="";
+let S=null, filter="diff", query="", vendor="", fdetails=false;
 const unchecked=new Set();  // écarts décochés dans la bannière d'alignement
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1370,9 +1486,22 @@ function statusText(p){
 }
 function B(act,label,p,m,cls=""){return `<button class="${cls}" data-act="${act}" data-p="${esc(p)}" data-m="${esc(m||"")}">${label}</button>`}
 
+// Badges de formats : barrés = à retirer ; × = retirer ce format (ici : tout de suite,
+// sur l'autre Mac : demande) ; ↺ = annuler une demande de retrait.
+function fmtBadges(p,id,o){
+  const drop=p.drop[id]||[], req=p.fpending[id]||[], me=id===S.me;
+  const attrs=f=>`data-p="${esc(p.key)}" data-m="${esc(id)}" data-f="${f}"`;
+  return `<div>${o.formats.map(f=>{
+    const d=drop.includes(f), r=req.includes(f);
+    const x = r ? `<button class="fx" data-act="fmt-cancel" ${attrs(f)} title="Annuler la demande de retrait">↺</button>`
+      : (o.formats.length>1 && (me||!d)) ? `<button class="fx" data-act="fmt-drop" ${attrs(f)} title="${me?"Retirer ce format de ce Mac":"Demander le retrait de ce format sur ce Mac"}">×</button>` : "";
+    return `<span class="fmt${d?" drop":""}" title="${d?(r?"Retrait demandé":"Format inutile : à retirer"):""}">${FL(f)}${x}</span>`;
+  }).join("")}</div>${o.kept_unwanted?`<div class="meta">seul format disponible (${FL(o.kept_unwanted)}) : gardé</div>`:""}`;
+}
+
 function cell(p,m){
   const id=m.machine_id, me=id===S.me, o=p.on[id], pend=p.pending[id];
-  let h = o ? `<div class="ver">${esc(o.version||"?")}</div><div>${o.formats.map(f=>`<span class="fmt">${f}</span>`).join("")}</div>`
+  let h = o ? `<div class="ver">${esc(o.version||"?")}</div>${fmtBadges(p,id,o)}`
             : `<div class="absent">—</div>`;
   let btns="";
   if(pend){
@@ -1407,6 +1536,32 @@ function renderVendors(){
 }
 function setVendor(k){ vendor=(k===vendor)?"":k; render(); window.scrollTo(0,0); }
 
+const FL=f=>f==="VST"?"VST2":f;  // affichage : « VST2 » pour ne pas confondre avec le VST3
+const dropCount=id=>S.plugins.reduce((a,p)=>a+((p.drop[id]||[]).length),0);
+const FMT_EXT={AU:".component",VST3:".vst3",VST:".vst",CLAP:".clap",AAX:".aaxplugin"};
+const FMT_INFO={AU:"Logic Pro, GarageBand, MainStage",VST3:"Ableton Live, Cubase, Reaper, FL Studio, Studio One…",
+  VST:"VST2 : ancien format, remplacé par le VST3",CLAP:"Bitwig, Reaper…",AAX:"Pro Tools uniquement"};
+
+// Bannière des formats à retirer de CE Mac (règle commune + demandes ponctuelles).
+function formatsBanner(){
+  const items=S.plugins.filter(p=>p.drop[S.me]);
+  if(!items.length) return "";
+  const per={}; items.forEach(p=>p.drop[S.me].forEach(f=>{per[f]=(per[f]||0)+1}));
+  return `<div class="banner"><b>Formats à retirer de ce Mac</b>
+    <span class="meta">${Object.entries(per).map(([f,c])=>`${FL(f)} : ${c}`).join(" · ")}${S.unwanted_formats.length?` — règle : retirer ${S.unwanted_formats.map(FL).join(", ")}`:""}</span>
+    <details ${fdetails?"open":""} id="fdetails"><summary>Voir le détail (${items.length} plug-in${items.length>1?"s":""})</summary>
+    <ul class="checks">${items.map(p=>`<li><label><input type="checkbox" data-fdrop="${esc(p.key)}" ${unchecked.has("f:"+p.key)?"":"checked"}>
+      <b>${esc(p.name)}</b> <span class="meta">${esc(p.vendor)} · ${p.drop[S.me].map(FL).join(", ")}${(p.fpending[S.me]||[]).length?" · demandé":""}</span></label></li>`).join("")}</ul></details>
+    <button class="primary" id="b-drop"></button>
+    <span class="meta">Direction la Corbeille. Le dernier format d'un plug-in n'est jamais retiré.</span></div>`;
+}
+function dropSelection(){ return S.plugins.filter(p=>p.drop[S.me] && !unchecked.has("f:"+p.key)); }
+function updateDropBtn(){
+  const b=$("#b-drop"); if(!b) return;
+  const n=dropSelection().reduce((a,p)=>a+p.drop[S.me].length,0);
+  b.textContent=`Retirer (${n} format${n>1?"s":""})`; b.disabled=!n;
+}
+
 // Bannière du mode maître : sur l'esclave, la liste des écarts à corriger (cases à cocher) ;
 // sur le maître, un simple rappel de ce que l'autre Mac aura à faire.
 function alignBanner(){
@@ -1438,7 +1593,7 @@ function render(){
   $("#sub").textContent="v"+S.version+" · dossier : "+S.sync_dir;
   const role=m=>S.master===m.machine_id?'<span class="tag master">MAÎTRE</span>':S.master?'<span class="tag slave">SUIT LE MAÎTRE</span>':"";
   const roleBtn=m=>ms.length<2?"":S.master===m.machine_id?`<button class="link" data-role="">Retirer le rôle de maître</button>`:`<button class="link" data-role="${esc(m.machine_id)}">Définir comme maître</button>`;
-  $("#machines").innerHTML=ms.map(m=>`<div class="mcard ${m.machine_id===S.me?"me":""} ${S.master===m.machine_id?"master":""}"><div class="mname">${esc(m.machine_name)}${m.machine_id===S.me?'<span class="tag">CE MAC</span>':""}${role(m)}</div><div class="msub">${m.count} plug-ins · scanné ${ago(m.scanned_at)}</div><div class="mrole">${roleBtn(m)}</div></div>`).join("")
+  $("#machines").innerHTML=ms.map(m=>`<div class="mcard ${m.machine_id===S.me?"me":""} ${S.master===m.machine_id?"master":""}"><div class="mname">${esc(m.machine_name)}${m.machine_id===S.me?'<span class="tag">CE MAC</span>':""}${role(m)}</div><div class="msub">${m.count} plug-ins · scanné ${ago(m.scanned_at)}${dropCount(m.machine_id)?` · <span style="color:var(--bad)">${dropCount(m.machine_id)} format${dropCount(m.machine_id)>1?"s":""} en trop</span>`:""}</div><div class="mrole">${roleBtn(m)}</div></div>`).join("")
     +(ms.length<2?`<div class="mcard hint">Un seul Mac pour l'instant. Installe l'app <b>PluginSync</b> sur ton autre Mac et ouvre-la : il apparaîtra ici.</div>`:"");
 
   const G=groups();
@@ -1446,9 +1601,11 @@ function render(){
   renderVendors();
 
   const mine=S.plugins.filter(p=>p.pending[S.me]);
-  $("#banner").innerHTML = alignBanner() + (mine.length ? `<div class="banner"><b>${mine.length} demande${mine.length>1?"s":""} pour ce Mac</b>
+  $("#banner").innerHTML = alignBanner() + formatsBanner() + (mine.length ? `<div class="banner"><b>${mine.length} demande${mine.length>1?"s":""} pour ce Mac</b>
     <ul>${mine.map(p=>`<li>${p.pending[S.me]==="install"?"Installer":"Désinstaller"} <b>${esc(p.name)}</b>${p.pending[S.me]==="install"&&!p.shared?" <span class='meta'>(installation manuelle"+(p.source?"":", aucune source enregistrée")+")</span>":""}</li>`).join("")}</ul>
     <button class="primary" id="b-apply">Appliquer</button></div>` : "");
+  updateDropBtn();
+  const fd=$("#fdetails"); if(fd) fd.addEventListener("toggle",()=>{fdetails=fd.open});
 
   const q=query.trim().toLowerCase();
   const items=G[filter].items.filter(p=>!q||p.name.toLowerCase().includes(q)||p.vendor.toLowerCase().includes(q));
@@ -1482,6 +1639,9 @@ document.addEventListener("click", async ev=>{
   const v=ev.target.closest("[data-vendor]"); if(v){setVendor(v.dataset.vendor);return;}
   if(ev.target.id==="b-apply") return applyPending();
   if(ev.target.id==="b-align") return alignNow();
+  if(ev.target.id==="b-drop") return dropNow();
+  if(ev.target.id==="b-formats") return openFormats();
+  if(ev.target.id==="b-fsave") return saveFormats();
   const r=ev.target.closest("[data-role]"); if(r) return setMaster(r.dataset.role);
   const b=ev.target.closest("[data-act]"); if(!b) return;
   ev.preventDefault();
@@ -1503,6 +1663,17 @@ document.addEventListener("click", async ev=>{
       if(!p.source && !p.shared && confirm("Ajouter l'URL de téléchargement (page de l'éditeur) pour la retrouver facilement sur l'autre Mac ?")) await setSource(p);
       break;
     case "cancel": await act("want",{plugin:key,target:m,state:null},"Demande annulée."); break;
+    case "fmt-drop":{
+      const f=b.dataset.f, label=f==="VST"?"VST2":f;
+      if(m===S.me){
+        const paths=((p.on[S.me]||{}).paths||[]).filter(x=>x.toLowerCase().endsWith(FMT_EXT[f]));
+        if(!confirm(`Retirer le format ${label} de ${p.name} sur ce Mac ?\n\nÀ la Corbeille :\n${paths.join("\n")}`)) return;
+        await act("uninstall",{plugin:key,formats:[f]},`${label} retiré de ${p.name}.`);
+      } else {
+        await act("want",{plugin:key,target:m,state:"absent",format:f},`Retrait du ${label} demandé sur « ${mname(m)} ».`);
+      }
+      break;}
+    case "fmt-cancel": await act("want",{plugin:key,target:m,state:null,format:b.dataset.f},"Demande annulée."); break;
     case "install": await act("install",{plugin:key},`${p.name} installé dans ~/Library/Audio/Plug-Ins.`); break;
     case "open_source": await act("open_source",{plugin:key}); break;
     case "ignore": await act("ignore",{plugin:key,value:true},`${p.name} ignoré.`); break;
@@ -1517,6 +1688,8 @@ document.addEventListener("click", async ev=>{
   }
 });
 document.addEventListener("change", ev=>{
+  const fc=ev.target.closest("[data-fdrop]");
+  if(fc){ if(fc.checked) unchecked.delete("f:"+fc.dataset.fdrop); else unchecked.add("f:"+fc.dataset.fdrop); updateDropBtn(); return; }
   const c=ev.target.closest("[data-align]"); if(!c) return;
   if(c.checked) unchecked.delete(c.dataset.align); else unchecked.add(c.dataset.align);
   render();
@@ -1530,6 +1703,30 @@ async function setMaster(id){
     if(!confirm("Retirer le rôle de maître ?\n\nLes Macs redeviennent égaux : plus d'alignement proposé.")) return;
     await act("master",{machine:null},"Plus de maître : les Macs sont égaux.");
   }
+}
+function openFormats(){
+  const cnt={}; S.plugins.forEach(p=>{const o=p.on[S.me]; if(o) o.formats.forEach(f=>cnt[f]=(cnt[f]||0)+1)});
+  $("#dlg-body").innerHTML=`<h3>Formats à garder</h3>
+    <p class="meta">Règle commune à tous tes Macs. Décoche un format pour le retirer partout : chaque Mac te proposera de mettre ces bundles à la Corbeille. Le dernier format d'un plug-in n'est jamais retiré.</p>
+    ${["AU","VST3","VST","CLAP","AAX"].map(f=>`<label class="fopt"><input type="checkbox" data-keep="${f}" ${S.unwanted_formats.includes(f)?"":"checked"}>
+      <b>${f==="VST"?"VST2":f}</b> <span class="meta">${FMT_INFO[f]} · ${cnt[f]||0} sur ce Mac</span></label>`).join("")}
+    <div class="row" style="margin-top:12px"><button class="primary" id="b-fsave">Enregistrer</button></div>`;
+  dlg.showModal();
+}
+async function saveFormats(){
+  const unwanted=[...document.querySelectorAll("[data-keep]")].filter(c=>!c.checked).map(c=>c.dataset.keep);
+  if(unwanted.length===5){ toast("Garde au moins un format.",true); return; }
+  if(unwanted.includes("AU") && !confirm("Retirer l'AU ?\n\nLogic Pro, GarageBand et MainStage n'utilisent QUE le format AU : ces plug-ins disparaîtraient de Logic.")) return;
+  dlg.close();
+  await act("formats",{unwanted}, unwanted.length?`Formats à retirer : ${unwanted.map(f=>f==="VST"?"VST2":f).join(", ")}.`:"Tous les formats sont gardés.");
+}
+async function dropNow(){
+  const items=dropSelection(); const n=items.reduce((a,p)=>a+p.drop[S.me].length,0);
+  if(!confirm(`Mettre à la Corbeille ${n} bundle${n>1?"s":""} de formats inutiles sur ce Mac ?\n\n${items.slice(0,12).map(p=>`${p.name} : ${p.drop[S.me].map(FL).join(", ")}`).join("\n")}${items.length>12?`\n… et ${items.length-12} autres`:""}`)) return;
+  const r=await act("drop_formats",{plugins:items.map(p=>p.key)}); if(!r) return;
+  items.forEach(p=>unchecked.delete("f:"+p.key));
+  $("#dlg-body").innerHTML=`<h3>Formats retirés</h3><p>✓ ${r.count} bundle${r.count>1?"s":""} à la Corbeille.</p><ul>${r.removed.map(x=>`<li>${esc(x)}</li>`).join("")}</ul><p class="meta">Relance ton DAW pour qu'il rescanne ses plug-ins.</p>`;
+  dlg.showModal();
 }
 async function alignNow(){
   const items=S.plugins.filter(p=>p.align[S.me] && !unchecked.has(p.key));

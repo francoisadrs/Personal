@@ -67,6 +67,18 @@ python3 pluginsync.py apply           # exécute les demandes pour ce Mac
 python3 pluginsync.py share Vital     # partage un bundle via le dossier synchronisé
 ```
 
+## Retirer des formats (VST2, AAX…)
+
+Un même plug-in est souvent installé en plusieurs formats : AU pour Logic, VST3, VST2, AAX pour Pro Tools… La plupart sont inutiles si tu n'utilises que Logic.
+
+- **Règle commune :** bouton **Formats…**, puis décoche les formats dont tu ne veux plus (par exemple VST2 et AAX). La règle vaut pour tous tes Mac : chacun affiche un bandeau **« Formats à retirer de ce Mac »**. Tu y coches ou décoches chaque plug-in, puis **Retirer** : les bundles vont à la Corbeille, en une seule fois.
+- **Au cas par cas :** le petit **×** sur un badge de format retire ce format, tout de suite sur ce Mac ou par une demande pour l'autre Mac. **↺** annule une demande. Un format barré est un format à retirer.
+- **Garde-fou :** le dernier format d'un plug-in n'est jamais retiré par ce biais. Un vieux plug-in qui n'existe qu'en VST2 est conservé, avec la mention « seul format disponible : gardé ». Pour le supprimer vraiment, utilise **Désinstaller**.
+- Les formats retirés ne comptent plus dans les différences entre Mac.
+- Ne décoche pas l'**AU** si tu utilises Logic, GarageBand ou MainStage : ils n'utilisent que ce format. L'app te le rappelle.
+
+En ligne de commande : `pluginsync.py formats --unwanted VST AAX`, puis `pluginsync.py formats --apply` sur chaque Mac.
+
 ## Mode maître / esclave
 
 Par défaut, les deux Mac sont égaux : PluginSync montre les différences et tu décides au cas par cas. Si l'un des deux doit servir de **référence**, rends-le **maître**. Clique sur **Définir comme maître** sous son nom, depuis n'importe lequel des deux Mac.
