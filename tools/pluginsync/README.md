@@ -67,6 +67,23 @@ python3 pluginsync.py apply           # exécute les demandes pour ce Mac
 python3 pluginsync.py share Vital     # partage un bundle via le dossier synchronisé
 ```
 
+## Mode maître / esclave
+
+Par défaut, les deux Mac sont égaux : PluginSync montre les différences et tu décides au cas par cas. Si l'un des deux doit servir de **référence**, rends-le **maître**. Clique sur **Définir comme maître** sous son nom, depuis n'importe lequel des deux Mac.
+
+- **Le maître** fait foi. Tu installes et désinstalles normalement dessus.
+- **L'autre Mac** affiche le bandeau **« Aligner ce Mac sur le maître »**, avec la liste des écarts :
+  - **Installer** ce que le maître a et pas lui : en un clic si un bundle est partagé, sinon avec un lien vers l'installeur de l'éditeur ;
+  - **Désinstaller** ce qu'il a en trop (vers la Corbeille) ;
+  - **Mettre à jour** les plug-ins plus anciens que sur le maître : avec l'installeur de l'éditeur.
+- **Rien n'est automatique.** Tu coches ou décoches chaque écart, puis tu cliques sur **Aligner**. Un plug-in **ignoré** n'est jamais touché : pratique pour en garder un seulement sur l'esclave.
+- **Ce que tu fais sur le maître se reporte** : si tu désinstalles un plug-in sur le maître, l'esclave se verra proposer de le retirer à sa prochaine ouverture.
+- **Ce qui n'est pas corrigé :** une différence de **formats seuls** (AU contre AU + VST3) est affichée mais n'est pas corrigée. Un esclave **plus à jour** que le maître n'est jamais rétrogradé.
+- **Sécurité :** si l'inventaire publié du maître est vide (scan raté, Mac réinstallé…), l'alignement est refusé.
+- Tu peux changer de maître ou **retirer le rôle** à tout moment. Le dernier choix l'emporte, quel que soit le Mac qui l'a fait.
+
+En ligne de commande : `pluginsync.py master "Mac Studio"` (ou `master aucun`), puis `pluginsync.py align` sur l'autre Mac.
+
 ## Comment ça marche (et pourquoi c'est robuste)
 
 ```

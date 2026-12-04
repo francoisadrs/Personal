@@ -145,6 +145,51 @@ class TwoMacs(unittest.TestCase):
         self.b.store.append_event(self.b.ctx, {"type": "ignore", "plugin": "vital", "value": True})
         self.assertTrue(self.a.plugin("vital")["ignored"])
 
+    def test_master_alignment(self):
+        # Pas de maître : aucun alignement proposé.
+        self.assertFalse(any(p["align"] for p in self.a.state()["plugins"]))
+        # Le MacBook choisit le Studio comme maître (le choix est partagé via iCloud).
+        ps.set_master(self.b.ctx, self.b.store, "idstudio")
+        st = self.a.state()
+        self.assertEqual(st["master"], "idstudio")
+        align = {p["key"]: p["align"] for p in st["plugins"]}
+        self.assertEqual(align["valhallasupermassive"], {"idmacbook": "install"})
+        self.assertEqual(align["vital"], {"idmacbook": "remove"})
+        self.assertEqual(align["serum"], {"idmacbook": "update"})       # 1.35 < 1.36
+        self.assertEqual(align["fabfilterproq3"], {})                   # formats seuls : pas d'action
+        # Le maître ne s'aligne jamais sur l'esclave.
+        with self.assertRaises(ps.PluginSyncError):
+            ps.align_local(self.a.ctx, self.a.store)
+        # Ignorer exclut de l'alignement ; une demande explicite passe avant.
+        self.a.store.append_event(self.a.ctx, {"type": "ignore", "plugin": "vital", "value": True})
+        self.assertEqual(self.a.plugin("vital")["align"], {})
+        # Alignement partiel (case décochée : Serum) avec bundle partagé pour Valhalla.
+        ps.share_bundle(self.a.ctx, self.a.store, "valhallasupermassive")
+        rep = ps.align_local(self.b.ctx, self.b.store, {"valhallasupermassive"})
+        self.assertEqual(rep["installed"], ["ValhallaSupermassive"])
+        self.assertEqual(self.b.plugin("serum")["align"], {"idmacbook": "update"})
+        # Le maître désinstalle quelque chose -> l'esclave se le voit proposer automatiquement.
+        ps.uninstall_local(self.a.ctx, self.a.store, "serum")
+        self.assertEqual(self.b.plugin("serum")["align"], {"idmacbook": "remove"})
+        rep = ps.align_local(self.b.ctx, self.b.store)
+        self.assertEqual(rep["removed"], ["Serum"])
+        self.assertFalse(any(p["align"] for p in self.b.state()["plugins"]))
+        # Retirer le maître : retour au mode égalitaire.
+        ps.set_master(self.a.ctx, self.a.store, None)
+        self.assertEqual(self.b.state()["master"], "")
+
+    def test_master_with_empty_inventory_is_refused(self):
+        inv_path = self.a.store.inventory_path(self.a.ctx)
+        inv = json.loads(inv_path.read_text())
+        inv["plugins"] = {}
+        inv_path.write_text(json.dumps(inv))
+        ps.set_master(self.b.ctx, self.b.store, "idstudio")
+        before = sorted(ps.scan(self.b.ctx.scan_roots))
+        # align_local rescanne CE Mac (le MacBook) mais lit l'inventaire publié du maître : vide -> refus.
+        with self.assertRaises(ps.PluginSyncError):
+            ps.align_local(self.b.ctx, self.b.store)
+        self.assertEqual(sorted(ps.scan(self.b.ctx.scan_roots)), before)
+
     def test_local_uninstall_single_format(self):
         ps.uninstall_local(self.a.ctx, self.a.store, "fabfilterproq3", ["VST3"])
         self.assertEqual(self.a.plugin("fabfilterproq3")["on"]["idstudio"]["formats"], ["AU"])
@@ -256,6 +301,7 @@ class AppLaunchContract(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(5)
+                proc.stdout.close()
         finally:
             shutil.rmtree(tmp)
 

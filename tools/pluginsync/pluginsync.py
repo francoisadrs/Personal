@@ -52,7 +52,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 
@@ -404,9 +404,13 @@ class Store:
 
 
 def resolve(events):
-    """Relit le journal -> (demandes actives, ignorés, sources, noms connus)."""
+    """Relit le journal -> (demandes actives, ignorés, sources, noms connus, Mac maître)."""
     wants, done, ignore, source, names = {}, set(), {}, {}, {}
+    master = ""
     for e in events:
+        if e.get("type") == "role":  # le dernier choix l'emporte, quel que soit le Mac qui l'a fait
+            master = e.get("master") or ""
+            continue
         p = e.get("plugin")
         if not p:
             continue
@@ -423,7 +427,7 @@ def resolve(events):
             source[p] = e.get("url") or ""
     active = {k: e for k, e in wants.items()
               if e.get("state") in ("present", "absent") and e["id"] not in done}
-    return active, ignore, source, names
+    return active, ignore, source, names, master
 
 
 # ----------------------------------------------------------------------------
@@ -443,7 +447,7 @@ def sync(ctx: Ctx, store: Store) -> dict:
         "plugins": plugins,
     }
     store.write_inventory(ctx, inv)
-    active, _, _, _ = resolve(store.load_events())
+    active = resolve(store.load_events())[0]
     for (p, target), e in active.items():
         if target == ctx.machine_id and (e["state"] == "present") == (p in plugins):
             store.append_event(ctx, {"type": "done", "plugin": p, "target": target, "ref": e["id"]})
@@ -452,8 +456,10 @@ def sync(ctx: Ctx, store: Store) -> dict:
 
 def build_state(ctx: Ctx, store: Store) -> dict:
     invs = store.load_inventories()
-    active, ignore, source, names = resolve(store.load_events())
+    active, ignore, source, names, master = resolve(store.load_events())
     shared = store.list_shared()
+    if master not in invs:
+        master = ""  # Mac maître inconnu (ancien Mac oublié…) : pas de maître
     machines = sorted(invs.values(), key=lambda i: (i["machine_id"] != ctx.machine_id,
                                                     i.get("machine_name", "").lower()))
     mids = [m["machine_id"] for m in machines]
@@ -506,10 +512,26 @@ def build_state(ctx: Ctx, store: Store) -> dict:
         else:
             status = "same"
 
+        # Mode maître : ce que chaque autre Mac doit faire pour copier le maître.
+        # Une demande explicite (pending) ou un plug-in ignoré passent avant.
+        align = {}
+        if master and not ignore.get(k, False):
+            ref = on.get(master)
+            for mid in mids:
+                if mid == master or (k, mid) in active:
+                    continue
+                mine = on.get(mid)
+                if ref and not mine:
+                    align[mid] = "install"
+                elif mine and not ref:
+                    align[mid] = "remove"
+                elif ref and mine and vkey(ref["version"]) > vkey(mine["version"]):
+                    align[mid] = "update"
+
         sh = shared.get(k)
         plugins.append({
             "key": k, "name": name, "vendor": vendor, "status": status,
-            "on": on, "wants": wants, "pending": pending,
+            "on": on, "wants": wants, "pending": pending, "align": align,
             "ignored": ignore.get(k, False), "source": source.get(k, ""),
             "shared": ({"version": sh.get("version", ""),
                         "formats": sorted(sh.get("formats", {}), key=FORMAT_ORDER.index),
@@ -532,6 +554,7 @@ def build_state(ctx: Ctx, store: Store) -> dict:
     return {
         "version": VERSION,
         "me": ctx.machine_id,
+        "master": master,
         "sync_dir": str(ctx.sync_dir),
         "machines": [{"machine_id": m["machine_id"], "machine_name": m.get("machine_name", "?"),
                       "scanned_at": m.get("scanned_at", ""), "count": len(m.get("plugins", {}))}
@@ -726,6 +749,52 @@ def apply_pending(ctx: Ctx, store: Store, keys=None) -> dict:
     return report
 
 
+def set_master(ctx: Ctx, store: Store, machine_id):
+    """Choisit le Mac maître (référence) ; None/"" = pas de maître (Macs égaux)."""
+    if machine_id and machine_id not in store.load_inventories():
+        raise PluginSyncError("Mac inconnu.")
+    return store.append_event(ctx, {"type": "role", "master": machine_id or ""})
+
+
+def align_local(ctx: Ctx, store: Store, keys=None) -> dict:
+    """Aligne CE Mac sur le maître : installe ce qui manque, retire ce qui est en trop.
+
+    keys : limite aux plug-ins cochés. Les mises à jour de version restent manuelles
+    (installeur de l'éditeur) sauf si un bundle partagé plus récent existe.
+    """
+    sync(ctx, store)
+    state = build_state(ctx, store)
+    master = state["master"]
+    if not master:
+        raise PluginSyncError("Aucun Mac maître n'est défini.")
+    if master == ctx.machine_id:
+        raise PluginSyncError("Ce Mac est le maître : c'est l'autre Mac qui s'aligne sur lui.")
+    minfo = next(m for m in state["machines"] if m["machine_id"] == master)
+    if minfo["count"] == 0:
+        raise PluginSyncError(f"L'inventaire de {minfo['machine_name']} est vide : alignement refusé "
+                              "par sécurité (ouvre PluginSync sur le maître pour le rescanner).")
+    report = {"removed": [], "installed": [], "manual": [], "errors": []}
+    for p in state["plugins"]:
+        action = p["align"].get(ctx.machine_id)
+        if not action or (keys is not None and p["key"] not in keys):
+            continue
+        try:
+            if action == "remove":
+                uninstall_local(ctx, store, p["key"])
+                report["removed"].append(p["name"])
+            elif action == "install" and p["shared"]:
+                install_shared(ctx, store, p["key"])
+                report["installed"].append(p["name"])
+            else:
+                report["manual"].append({"key": p["key"], "name": p["name"], "source": p["source"],
+                                         "update": action == "update",
+                                         "version": p["on"][master]["version"]})
+        except PluginSyncError as e:
+            report["errors"].append(f"{p['name']} : {e}")
+    sync(ctx, store)
+    return report
+
+
 def request(ctx: Ctx, store: Store, key: str, target: str, state, name="", vendor=""):
     if state not in ("present", "absent", None):
         raise PluginSyncError("État demandé invalide.")
@@ -793,6 +862,13 @@ def make_server(ctx: Ctx, store: Store, port=0):
         if d.is_dir() and d.parent == store.bundles:
             shutil.rmtree(d)
 
+    def a_master(b):
+        return set_master(ctx, store, b.get("machine"))
+
+    def a_align(b):
+        keys = b.get("plugins")
+        return align_local(ctx, store, set(keys) if isinstance(keys, list) else None)
+
     def a_apply(b):
         return apply_pending(ctx, store, b.get("plugins"))
 
@@ -816,7 +892,7 @@ def make_server(ctx: Ctx, store: Store, port=0):
     actions = {
         "scan": a_scan, "want": a_want, "ignore": a_ignore, "source": a_source,
         "uninstall": a_uninstall, "install": a_install, "share": a_share,
-        "unshare": a_unshare, "apply": a_apply, "open_source": a_open_source,
+        "unshare": a_unshare, "apply": a_apply, "master": a_master, "align": a_align, "open_source": a_open_source,
         "reveal": a_reveal, "reset_au": a_reset_au,
     }
 
@@ -1034,6 +1110,59 @@ def cmd_apply(ctx: Ctx, store: Store, args):
         print(f"✗ {e}")
 
 
+def _machine_by_name(store: Store, name: str) -> str:
+    invs = store.load_inventories()
+    hits = [i["machine_id"] for i in invs.values()
+            if i.get("machine_name", "").lower() == name.lower() or i["machine_id"] == name]
+    if not hits:
+        names = ", ".join(i.get("machine_name", "?") for i in invs.values())
+        raise PluginSyncError(f"Mac « {name} » inconnu. Macs connus : {names}")
+    return hits[0]
+
+
+def cmd_master(ctx: Ctx, store: Store, args):
+    sync(ctx, store)
+    if args.machine is None:
+        st = build_state(ctx, store)
+        names = {m["machine_id"]: m["machine_name"] for m in st["machines"]}
+        print(f"Maître : {names[st['master']]}" if st["master"] else "Aucun maître (Macs égaux).")
+        return
+    if args.machine.lower() in ("aucun", "none", "-"):
+        set_master(ctx, store, None)
+        print("✓ Plus de maître : les Macs sont égaux.")
+        return
+    mid = "" if args.machine == "" else (ctx.machine_id if args.machine.lower() in ("moi", "me", "ici")
+                                         else _machine_by_name(store, args.machine))
+    set_master(ctx, store, mid)
+    print("✓ Maître défini. Les autres Macs pourront s'aligner dessus (pluginsync align).")
+
+
+def cmd_align(ctx: Ctx, store: Store, args):
+    sync(ctx, store)
+    st = build_state(ctx, store)
+    todo = [p for p in st["plugins"] if ctx.machine_id in p["align"]]
+    if not todo:
+        print("Ce Mac est déjà aligné sur le maître." if st["master"] and st["master"] != ctx.machine_id
+              else "Rien à aligner (pas de maître, ou ce Mac est le maître).")
+        return
+    sign = {"install": "+", "remove": "−", "update": "↑"}
+    for p in todo:
+        print(f"  {sign[p['align'][ctx.machine_id]]} {p['name']}")
+    if not args.yes and input("Aligner ce Mac ? [o/N] ").strip().lower() not in ("o", "oui", "y", "yes"):
+        print("Annulé.")
+        return
+    rep = align_local(ctx, store)
+    for n in rep["removed"]:
+        print(f"✓ désinstallé : {n}")
+    for n in rep["installed"]:
+        print(f"✓ installé : {n}")
+    for m in rep["manual"]:
+        what = f"mettre à jour en {m['version']}" if m["update"] else "installer"
+        print(f"→ à {what} à la main : {m['name']}" + (f"  ({m['source']})" if m["source"] else ""))
+    for e in rep["errors"]:
+        print(f"✗ {e}")
+
+
 def cmd_share(ctx: Ctx, store: Store, args):
     sync(ctx, store)
     p = _find_key(ctx, store, args.name)
@@ -1059,6 +1188,10 @@ def main(argv=None):
     u.add_argument("--yes", "-y", action="store_true")
     a = sub.add_parser("apply", help="exécute les demandes en attente pour ce Mac")
     a.add_argument("--yes", "-y", action="store_true")
+    ms = sub.add_parser("master", help="affiche ou choisit le Mac maître (référence)")
+    ms.add_argument("machine", nargs="?", help="nom du Mac, « moi », ou « aucun »")
+    al = sub.add_parser("align", help="aligne ce Mac sur le Mac maître")
+    al.add_argument("--yes", "-y", action="store_true")
     sh = sub.add_parser("share", help="partage le bundle d'un plug-in via le dossier synchronisé")
     sh.add_argument("name")
     ui = sub.add_parser("ui", help="ouvre l'interface dans le navigateur (défaut)")
@@ -1082,6 +1215,10 @@ def main(argv=None):
             cmd_uninstall(ctx, store, args)
         elif cmd == "apply":
             cmd_apply(ctx, store, args)
+        elif cmd == "master":
+            cmd_master(ctx, store, args)
+        elif cmd == "align":
+            cmd_align(ctx, store, args)
         elif cmd == "share":
             cmd_share(ctx, store, args)
         else:
@@ -1116,6 +1253,14 @@ h1 small{font-weight:400;color:var(--muted);font-size:12px}
 .mcard{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;min-width:180px}
 .mcard.me{border-color:var(--accent)}
 .mcard.hint{color:var(--muted);max-width:420px;font-size:12.5px}
+.mcard.master{box-shadow:inset 0 0 0 1px var(--warn)}
+.tag.master{color:var(--warn);border-color:var(--warn)}.tag.slave{color:var(--muted);border-color:var(--line)}
+.mrole{margin-top:3px}
+.pend.update{background:rgba(168,103,15,.14);color:var(--warn)}
+.pend.align{font-weight:500}
+.banner.info{background:var(--card);border-color:var(--line)}
+.checks{list-style:none;padding-left:2px!important}.checks li{margin:3px 0}.checks label{cursor:pointer}
+.checks input{margin-right:6px;vertical-align:-1px}
 .mname{font-weight:600}.msub{color:var(--muted);font-size:12px}
 .tag{font-size:10.5px;font-weight:600;color:var(--accent);border:1px solid var(--accent);border-radius:20px;padding:0 6px;margin-left:4px;vertical-align:1px}
 button{font:inherit;font-size:12.5px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:7px;padding:4px 10px;cursor:pointer}
@@ -1183,6 +1328,7 @@ dialog h3{margin-top:0}
 const TOKEN="__TOKEN__";
 const IN_APP=new URLSearchParams(location.search).has("app");
 let S=null, filter="diff", query="", vendor="";
+const unchecked=new Set();  // écarts décochés dans la bannière d'alignement
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const dlg=$("#dlg");
@@ -1233,6 +1379,12 @@ function cell(p,m){
     h+=`<div><span class="pend ${pend}">${pend==="install"?"À installer":"À désinstaller"}</span> ${B("cancel","annuler",p.key,id,"link")}</div>`;
     if(me && pend==="remove") btns+=B("uninstall","Désinstaller maintenant",p.key,id,"danger");
     if(me && pend==="install"){ if(p.shared) btns+=B("install","Installer le bundle",p.key,id,"primary"); if(p.source) btns+=B("open_source","Télécharger ↗",p.key,id); }
+  } else if(p.align[id]){
+    const a=p.align[id], ref=p.on[S.master];
+    h+=`<div><span class="pend align ${a}" title="Pour copier le Mac maître">${a==="install"?"Manque (maître)":a==="remove"?"En trop (maître)":"À mettre à jour → "+esc(ref.version)}</span></div>`;
+    if(o) btns+= me ? B("uninstall","Désinstaller",p.key,id,"danger") : B("want-absent","Désinstaller là-bas",p.key,id,"danger");
+    else if(me && p.shared) btns+=B("install","Installer le bundle",p.key,id,"primary");
+    if(me && a!=="remove" && p.source) btns+=B("open_source","Télécharger ↗",p.key,id);
   } else if(o){
     btns+= me ? B("uninstall","Désinstaller",p.key,id,"danger") : B("want-absent","Désinstaller là-bas",p.key,id,"danger");
   } else {
@@ -1255,10 +1407,38 @@ function renderVendors(){
 }
 function setVendor(k){ vendor=(k===vendor)?"":k; render(); window.scrollTo(0,0); }
 
+// Bannière du mode maître : sur l'esclave, la liste des écarts à corriger (cases à cocher) ;
+// sur le maître, un simple rappel de ce que l'autre Mac aura à faire.
+function alignBanner(){
+  if(!S.master) return "";
+  const master=S.machines.find(m=>m.machine_id===S.master);
+  if(S.master===S.me){
+    const lines=S.machines.filter(m=>m.machine_id!==S.me).map(m=>{
+      const n=S.plugins.filter(p=>p.align[m.machine_id]).length;
+      return n?`« ${esc(m.machine_name)} » a ${n} écart${n>1?"s":""} avec ce Mac : ils lui seront proposés à la prochaine ouverture de PluginSync.`
+              :`« ${esc(m.machine_name)} » est aligné sur ce Mac. ✓`;
+    });
+    return `<div class="banner info"><b>Ce Mac est le maître.</b> ${lines.join(" ")}</div>`;
+  }
+  const items=S.plugins.filter(p=>p.align[S.me]);
+  if(!items.length) return `<div class="banner info">✓ Ce Mac est aligné sur le maître « ${esc(master.machine_name)} ».</div>`;
+  const verb={install:"Installer",remove:"Désinstaller",update:"Mettre à jour"};
+  const old=(Date.now()-new Date(master.scanned_at))/86400000>7;
+  const n=items.filter(p=>!unchecked.has(p.key)).length;
+  return `<div class="banner"><b>Aligner ce Mac sur le maître « ${esc(master.machine_name)} »</b>
+    <span class="meta">— maître scanné ${ago(master.scanned_at)}${old?" : ouvre PluginSync dessus pour un inventaire à jour":""}</span>
+    <ul class="checks">${items.map(p=>{const a=p.align[S.me];return `<li><label><input type="checkbox" data-align="${esc(p.key)}" ${unchecked.has(p.key)?"":"checked"}>
+      ${verb[a]} <b>${esc(p.name)}</b> <span class="meta">${esc(p.vendor)}${a==="update"?` · ${esc(p.on[S.me].version)} → ${esc(p.on[S.master].version)}`:""}${a!=="remove"&&!(a==="install"&&p.shared)?" · installeur de l'éditeur":""}</span></label></li>`}).join("")}</ul>
+    <button class="primary" id="b-align" ${n?"":"disabled"}>Aligner (${n})</button>
+    <span class="meta">Décoche un écart pour le laisser tel quel cette fois-ci, ou « Ignorer » le plug-in pour l'exclure durablement.</span></div>`;
+}
+
 function render(){
   const ms=S.machines;
   $("#sub").textContent="v"+S.version+" · dossier : "+S.sync_dir;
-  $("#machines").innerHTML=ms.map(m=>`<div class="mcard ${m.machine_id===S.me?"me":""}"><div class="mname">${esc(m.machine_name)}${m.machine_id===S.me?'<span class="tag">CE MAC</span>':""}</div><div class="msub">${m.count} plug-ins · scanné ${ago(m.scanned_at)}</div></div>`).join("")
+  const role=m=>S.master===m.machine_id?'<span class="tag master">MAÎTRE</span>':S.master?'<span class="tag slave">SUIT LE MAÎTRE</span>':"";
+  const roleBtn=m=>ms.length<2?"":S.master===m.machine_id?`<button class="link" data-role="">Retirer le rôle de maître</button>`:`<button class="link" data-role="${esc(m.machine_id)}">Définir comme maître</button>`;
+  $("#machines").innerHTML=ms.map(m=>`<div class="mcard ${m.machine_id===S.me?"me":""} ${S.master===m.machine_id?"master":""}"><div class="mname">${esc(m.machine_name)}${m.machine_id===S.me?'<span class="tag">CE MAC</span>':""}${role(m)}</div><div class="msub">${m.count} plug-ins · scanné ${ago(m.scanned_at)}</div><div class="mrole">${roleBtn(m)}</div></div>`).join("")
     +(ms.length<2?`<div class="mcard hint">Un seul Mac pour l'instant. Installe l'app <b>PluginSync</b> sur ton autre Mac et ouvre-la : il apparaîtra ici.</div>`:"");
 
   const G=groups();
@@ -1266,9 +1446,9 @@ function render(){
   renderVendors();
 
   const mine=S.plugins.filter(p=>p.pending[S.me]);
-  $("#banner").innerHTML = mine.length ? `<div class="banner"><b>${mine.length} demande${mine.length>1?"s":""} pour ce Mac</b>
+  $("#banner").innerHTML = alignBanner() + (mine.length ? `<div class="banner"><b>${mine.length} demande${mine.length>1?"s":""} pour ce Mac</b>
     <ul>${mine.map(p=>`<li>${p.pending[S.me]==="install"?"Installer":"Désinstaller"} <b>${esc(p.name)}</b>${p.pending[S.me]==="install"&&!p.shared?" <span class='meta'>(installation manuelle"+(p.source?"":", aucune source enregistrée")+")</span>":""}</li>`).join("")}</ul>
-    <button class="primary" id="b-apply">Appliquer</button></div>` : "";
+    <button class="primary" id="b-apply">Appliquer</button></div>` : "");
 
   const q=query.trim().toLowerCase();
   const items=G[filter].items.filter(p=>!q||p.name.toLowerCase().includes(q)||p.vendor.toLowerCase().includes(q));
@@ -1301,6 +1481,8 @@ document.addEventListener("click", async ev=>{
   const f=ev.target.closest("[data-filter]"); if(f){filter=f.dataset.filter;render();return;}
   const v=ev.target.closest("[data-vendor]"); if(v){setVendor(v.dataset.vendor);return;}
   if(ev.target.id==="b-apply") return applyPending();
+  if(ev.target.id==="b-align") return alignNow();
+  const r=ev.target.closest("[data-role]"); if(r) return setMaster(r.dataset.role);
   const b=ev.target.closest("[data-act]"); if(!b) return;
   ev.preventDefault();
   const key=b.dataset.p, m=b.dataset.m, p=S.plugins.find(x=>x.key===key);
@@ -1334,17 +1516,43 @@ document.addEventListener("click", async ev=>{
     case "reveal": await act("reveal",{plugin:key}); break;
   }
 });
+document.addEventListener("change", ev=>{
+  const c=ev.target.closest("[data-align]"); if(!c) return;
+  if(c.checked) unchecked.delete(c.dataset.align); else unchecked.add(c.dataset.align);
+  render();
+});
+async function setMaster(id){
+  if(id){
+    const name=mname(id), other=S.machines.filter(m=>m.machine_id!==id).map(m=>`« ${m.machine_name} »`).join(", ");
+    if(!confirm(`Faire de « ${name} » le Mac maître ?\n\n${other} devra avoir exactement les mêmes plug-ins : PluginSync y proposera d'installer ce qui manque et de désinstaller ce qui est en trop. Rien n'est fait sans ta confirmation, et les plug-ins « ignorés » ne sont jamais touchés.`)) return;
+    await act("master",{machine:id},`« ${name} » est le maître.`);
+  } else {
+    if(!confirm("Retirer le rôle de maître ?\n\nLes Macs redeviennent égaux : plus d'alignement proposé.")) return;
+    await act("master",{machine:null},"Plus de maître : les Macs sont égaux.");
+  }
+}
+async function alignNow(){
+  const items=S.plugins.filter(p=>p.align[S.me] && !unchecked.has(p.key));
+  const c={install:0,remove:0,update:0}; items.forEach(p=>c[p.align[S.me]]++);
+  const parts=[]; if(c.install) parts.push(`${c.install} à installer`); if(c.remove) parts.push(`${c.remove} à désinstaller (Corbeille)`); if(c.update) parts.push(`${c.update} à mettre à jour`);
+  if(!confirm(`Aligner ce Mac sur « ${mname(S.master)} » ?\n\n${parts.join(", ")}.\nLes installations sans bundle partagé et les mises à jour te seront listées avec leur lien de téléchargement.`)) return;
+  const r=await act("align",{plugins:items.map(p=>p.key)}); if(!r) return;
+  items.forEach(p=>unchecked.delete(p.key));
+  showReport(r,"Alignement terminé");
+}
 async function setSource(p){
   const url=prompt(`URL de téléchargement de ${p.name} :`, p.source||"https://");
   if(url===null) return;
   await act("source",{plugin:p.key,url:url==="https://"?"":url},"Source enregistrée.");
 }
 async function applyPending(){
-  const r=await act("apply",{}); if(!r) return;
-  let h="<h3>Demandes appliquées</h3>";
+  const r=await act("apply",{}); if(r) showReport(r,"Demandes appliquées");
+}
+function showReport(r,title){
+  let h=`<h3>${title}</h3>`;
   if(r.removed.length) h+=`<p>✓ Désinstallés (Corbeille) : ${r.removed.map(esc).join(", ")}</p>`;
   if(r.installed.length) h+=`<p>✓ Installés : ${r.installed.map(esc).join(", ")}</p>`;
-  if(r.manual.length) h+=`<p>À installer avec l'installeur de l'éditeur :</p><ul>${r.manual.map(m=>`<li>${esc(m.name)} ${m.source?`— <a href="#" data-act="open_source" data-p="${esc(m.key)}">télécharger ↗</a>`:"(aucune source enregistrée)"}</li>`).join("")}</ul><p class="meta">Ces demandes disparaîtront toutes seules dès que le plug-in sera détecté.</p>`;
+  if(r.manual.length) h+=`<p>À faire avec l'installeur de l'éditeur :</p><ul>${r.manual.map(m=>`<li>${m.update?"Mettre à jour":"Installer"} ${esc(m.name)}${m.update&&m.version?" en "+esc(m.version):""} ${m.source?`— <a href="#" data-act="open_source" data-p="${esc(m.key)}">télécharger ↗</a>`:"(aucune source enregistrée)"}</li>`).join("")}</ul><p class="meta">Ces lignes disparaîtront toutes seules dès que le plug-in sera détecté.</p>`;
   if(r.errors.length) h+=`<p style="color:var(--bad)">${r.errors.map(esc).join("<br>")}</p>`;
   if(r.removed.length||r.installed.length) h+=`<p class="meta">Relance ton DAW (ou « Vider le cache AU ») pour qu'il voie les changements.</p>`;
   $("#dlg-body").innerHTML=h; dlg.showModal();
