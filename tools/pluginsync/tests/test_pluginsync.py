@@ -203,6 +203,36 @@ class TwoMacs(unittest.TestCase):
             httpd.server_close()
 
 
+class Vendors(unittest.TestCase):
+    def test_vendor_key_and_label(self):
+        self.assertEqual(ps.vendor_key("Valhalla DSP, LLC"), ps.vendor_key("valhalladsp"))
+        self.assertEqual(ps.vendor_key("native-instruments"), ps.vendor_key("Native Instruments GmbH"))
+        self.assertNotEqual(ps.vendor_key("Soundlab"), ps.vendor_key("Soundl"))  # pas de suffixe collé
+        self.assertEqual(ps.vendor_label("Valhalla DSP, LLC"), "Valhalla DSP")
+        self.assertEqual(ps.vendor_label("native-instruments"), "Native Instruments")
+        self.assertEqual(ps.vendor_label("FabFilter"), "FabFilter")
+
+    def test_state_groups_vendors_under_best_name(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            mac = Mac(tmp, "Studio", tmp / "sync")
+            make_bundle(mac.system, "Components", "FabFilter Pro-Q 3.component", "3.2",
+                        "com.fabfilter.Pro-Q.AU.3", "FabFilter: Pro-Q 3")
+            # Pro-C 2 seulement en VST3 : l'éditeur ne vient que du bundle id (« fabfilter »).
+            make_bundle(mac.system, "VST3", "FabFilter Pro-C 2.vst3", "2.1", "com.fabfilter.Pro-C.vst3.2")
+            make_bundle(mac.system, "VST3", "Kontakt 7.vst3", "7.10", "com.native-instruments.Kontakt7")
+            make_bundle(mac.system, "VST3", "Mystery.vst3", "1.0", "")
+            ps.sync(mac.ctx, mac.store)
+            by_name = {p["name"]: p for p in mac.state()["plugins"]}
+            self.assertEqual(by_name["FabFilter Pro-C 2"]["vendor"], "FabFilter")
+            self.assertEqual(by_name["FabFilter Pro-C 2"]["vendor_key"],
+                             by_name["FabFilter Pro-Q 3"]["vendor_key"])
+            self.assertEqual(by_name["Kontakt 7"]["vendor"], "Native Instruments")
+            self.assertEqual(by_name["Mystery"]["vendor_key"], "")
+        finally:
+            shutil.rmtree(tmp)
+
+
 class AppLaunchContract(unittest.TestCase):
     """Ce que PluginSync.app attend du moteur : ligne READY, page servie avec ?app=1."""
 

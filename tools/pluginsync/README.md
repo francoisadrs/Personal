@@ -47,6 +47,7 @@ Cette commande est nécessaire parce que l'app n'est pas signée par un compte d
 | Tu veux… | Dans l'interface |
 |---|---|
 | Voir les différences | Onglet **Différences** (par défaut) |
+| Voir les plug-ins d'un éditeur (FabFilter, Native Instruments…) | Menu **Tous les éditeurs** à côté de la recherche, ou clic sur le nom de l'éditeur dans une ligne (re-clic pour retirer le filtre). Les compteurs des onglets suivent le filtre. |
 | Supprimer un plug-in de ce Mac | **Désinstaller** dans la colonne de ce Mac. PluginSync propose ensuite de le retirer aussi de l'autre Mac. |
 | Supprimer un plug-in de l'autre Mac | **Désinstaller là-bas** : la demande s'exécute à la prochaine ouverture sur l'autre Mac (bouton **Appliquer**) |
 | Avoir un plug-in sur l'autre Mac | **Installer là-bas**, puis **Source…** pour coller la page de téléchargement de l'éditeur, ou **Partager le bundle** s'il est gratuit ou sans activation |
@@ -60,6 +61,7 @@ En ligne de commande :
 
 ```bash
 python3 pluginsync.py status          # différences entre tes Mac
+python3 pluginsync.py status --all --vendor FabFilter
 python3 pluginsync.py uninstall "Pro-Q 3" --format VST3
 python3 pluginsync.py apply           # exécute les demandes pour ce Mac
 python3 pluginsync.py share Vital     # partage un bundle via le dossier synchronisé

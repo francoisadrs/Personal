@@ -52,7 +52,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 IS_MAC = sys.platform == "darwin"
 HOME = Path.home()
 
@@ -119,6 +119,26 @@ def norm_version(v: str) -> str:
     while len(parts) > 1 and parts[-1] == 0:
         parts.pop()
     return ".".join(str(p) for p in parts) if parts else (v or "").strip()
+
+
+LEGAL_SUFFIXES = {"llc", "inc", "ltd", "limited", "gmbh", "ag", "sas", "sarl", "srl", "bv",
+                  "ab", "oy", "co", "corp", "corporation", "plc", "pty", "kg", "sa"}
+
+
+def vendor_key(vendor: str) -> str:
+    """« Valhalla DSP, LLC », « valhalladsp », « native-instruments » -> clé commune."""
+    words = re.findall(r"[a-z0-9]+", (vendor or "").lower())
+    while len(words) > 1 and words[-1] in LEGAL_SUFFIXES:
+        words.pop()
+    return "".join(words)
+
+
+def vendor_label(vendor: str) -> str:
+    """Nom d'éditeur présentable : sans forme juridique, capitalisé s'il vient d'un bundle id."""
+    v = re.sub(r"[\s,]+(" + "|".join(LEGAL_SUFFIXES) + r")\.?$", "", (vendor or "").strip(), flags=re.I)
+    if v and v == v.lower():
+        v = " ".join(w.capitalize() for w in re.split(r"[-_\s]+", v) if w)
+    return v
 
 
 def computer_name() -> str:
@@ -496,6 +516,18 @@ def build_state(ctx: Ctx, store: Store) -> dict:
                         "shared_by": sh.get("shared_by_name", ""),
                         "shared_at": sh.get("shared_at", "")} if sh else None),
         })
+    # Un seul nom par éditeur : « fabfilter » (bundle id) et « FabFilter » (Audio Unit)
+    # sont regroupés sous le nom le plus soigné (avec majuscules, le plus fréquent).
+    candidates = {}
+    for p in plugins:
+        k = vendor_key(p["vendor"])
+        p["vendor_key"] = k
+        if p["vendor"]:
+            c = candidates.setdefault(k, {})
+            c[p["vendor"]] = c.get(p["vendor"], 0) + 1
+    best = {k: max(c, key=lambda v: (v != v.lower(), c[v], len(v))) for k, c in candidates.items()}
+    for p in plugins:
+        p["vendor"] = vendor_label(best.get(p["vendor_key"], p["vendor"]))
     plugins.sort(key=lambda p: (p["vendor"].lower(), p["name"].lower()))
     return {
         "version": VERSION,
@@ -940,7 +972,10 @@ def cmd_status(ctx: Ctx, store: Store, args):
         print(f"• {m['machine_name']} : {m['count']} plug-ins, scanné {m['scanned_at'][:16].replace('T', ' ')} UTC{me}")
     print()
     shown = 0
+    vk = vendor_key(args.vendor) if getattr(args, "vendor", None) else None
     for p in st["plugins"]:
+        if vk is not None and p["vendor_key"] != vk:
+            continue
         if not args.all and (p["status"] == "same" or p["ignored"]) and not p["pending"]:
             continue
         shown += 1
@@ -1017,6 +1052,7 @@ def main(argv=None):
     sub.add_parser("scan", help="scanne ce Mac et publie son inventaire")
     s = sub.add_parser("status", help="affiche les différences entre tes Mac")
     s.add_argument("--all", action="store_true", help="tout afficher, y compris l'identique")
+    s.add_argument("--vendor", help="seulement les plug-ins de cet éditeur (ex. FabFilter)")
     u = sub.add_parser("uninstall", help="désinstalle un plug-in de ce Mac (Corbeille)")
     u.add_argument("name")
     u.add_argument("--format", action="append", choices=FORMAT_ORDER, help="seulement ce(s) format(s)")
@@ -1100,7 +1136,9 @@ th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);verti
 th{font-size:11.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);font-weight:600;background:var(--card)}
 tr:last-child td{border-bottom:none}
 tr.ignored td{opacity:.55}
-.pname{font-weight:600}.vendor{color:var(--muted);font-size:12px}
+.pname{font-weight:600}.vendor{color:var(--muted);font-size:12px;cursor:pointer}.vendor:hover{color:var(--accent);text-decoration:underline}
+select{font:inherit;font-size:13px;padding:5px 8px;border-radius:7px;border:1px solid var(--line);background:var(--card);color:var(--fg);max-width:240px}
+select.on{border-color:var(--accent);color:var(--accent);font-weight:600}
 .ver{font-variant-numeric:tabular-nums}
 .fmt{display:inline-block;font-size:10.5px;background:var(--chip);border-radius:4px;padding:0 5px;margin:2px 3px 0 0}
 .absent{color:var(--muted)}
@@ -1128,6 +1166,7 @@ dialog h3{margin-top:0}
   <div class="row toolbar">
     <div class="row chips" id="chips"></div>
     <input type="search" id="q" placeholder="Rechercher un plug-in ou un éditeur…">
+    <select id="vendor" title="Filtrer par éditeur"></select>
     <div class="spacer"></div>
     <button id="b-scan">Rescanner</button>
     <button id="b-au" title="Force macOS/Logic à revalider les Audio Units">Vider le cache AU</button>
@@ -1143,7 +1182,7 @@ dialog h3{margin-top:0}
 <script>
 const TOKEN="__TOKEN__";
 const IN_APP=new URLSearchParams(location.search).has("app");
-let S=null, filter="diff", query="";
+let S=null, filter="diff", query="", vendor="";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const dlg=$("#dlg");
@@ -1167,8 +1206,8 @@ function ago(iso){ if(!iso) return "jamais"; const s=(Date.now()-new Date(iso))/
   if(s<86400) return "il y a "+Math.round(s/3600)+" h"; return "il y a "+Math.round(s/86400)+" j"; }
 const mname=id=>(S.machines.find(m=>m.machine_id===id)||{}).machine_name||"?";
 
-function groups(){
-  const P=S.plugins;
+function groups(byVendor=true){
+  const P=byVendor&&vendor?S.plugins.filter(p=>p.vendor_key===vendor):S.plugins;
   return {
     diff:{label:"Différences", items:P.filter(p=>!p.ignored && (p.status!=="same"||Object.keys(p.pending).length))},
     todo:{label:"Demandes en cours", items:P.filter(p=>Object.keys(p.pending).length)},
@@ -1203,6 +1242,19 @@ function cell(p,m){
   return h+(btns?`<div class="cellbtns">${btns}</div>`:"");
 }
 
+// Menu des éditeurs : compte les plug-ins de l'onglet courant (Différences, Tout…).
+function renderVendors(){
+  const pool=groups(false)[filter].items, all=new Map();
+  for(const p of S.plugins) if(!all.has(p.vendor_key)) all.set(p.vendor_key,p.vendor||"Éditeur inconnu");
+  const n=new Map(); for(const p of pool) n.set(p.vendor_key,(n.get(p.vendor_key)||0)+1);
+  const keys=[...all.keys()].filter(k=>n.get(k)||k===vendor).sort((a,b)=>all.get(a).localeCompare(all.get(b),"fr",{sensitivity:"base"}));
+  const sel=$("#vendor");
+  sel.innerHTML=`<option value="">Tous les éditeurs (${keys.length})</option>`+
+    keys.map(k=>`<option value="${esc(k)}"${k===vendor?" selected":""}>${esc(all.get(k))} · ${n.get(k)||0}</option>`).join("");
+  sel.className=vendor?"on":"";
+}
+function setVendor(k){ vendor=(k===vendor)?"":k; render(); window.scrollTo(0,0); }
+
 function render(){
   const ms=S.machines;
   $("#sub").textContent="v"+S.version+" · dossier : "+S.sync_dir;
@@ -1211,6 +1263,7 @@ function render(){
 
   const G=groups();
   $("#chips").innerHTML=Object.entries(G).map(([k,g])=>`<button class="${k===filter?"on":""}" data-filter="${k}">${g.label} · ${g.items.length}</button>`).join("");
+  renderVendors();
 
   const mine=S.plugins.filter(p=>p.pending[S.me]);
   $("#banner").innerHTML = mine.length ? `<div class="banner"><b>${mine.length} demande${mine.length>1?"s":""} pour ce Mac</b>
@@ -1220,7 +1273,8 @@ function render(){
   const q=query.trim().toLowerCase();
   const items=G[filter].items.filter(p=>!q||p.name.toLowerCase().includes(q)||p.vendor.toLowerCase().includes(q));
   if(!items.length){
-    $("#list").innerHTML=`<div class="empty">${filter==="diff"&&!q?(ms.length>1?"Aucune différence : tes Mac ont les mêmes plug-ins. 🎉":"Rien à comparer tant que l'autre Mac n'a pas été scanné."):"Aucun plug-in."}</div>`;
+    const vname=vendor?$("#vendor").selectedOptions[0].text.split(" · ")[0]:"";
+    $("#list").innerHTML=`<div class="empty">${vendor&&!q?(filter==="diff"?`Aucune différence pour ${esc(vname)} : tes Mac sont à jour. 🎉`:`Aucun plug-in ${esc(vname)} ici.`):filter==="diff"&&!q?(ms.length>1?"Aucune différence : tes Mac ont les mêmes plug-ins. 🎉":"Rien à comparer tant que l'autre Mac n'a pas été scanné."):"Aucun plug-in."}</div>`;
     return;
   }
   $("#list").innerHTML=`<table><thead><tr><th>Plug-in</th>${ms.map(m=>`<th>${esc(m.machine_name)}${m.machine_id===S.me?" (ce Mac)":""}</th>`).join("")}<th>État</th><th>Options</th></tr></thead><tbody>`+
@@ -1230,7 +1284,7 @@ function render(){
      if(p.source) meta.push(`<a href="#" data-act="open_source" data-p="${esc(p.key)}">source ↗</a>`);
      if(p.shared) meta.push(`bundle partagé v${esc(p.shared.version)} (${p.shared.formats.join("/")}) par ${esc(p.shared.shared_by)}`);
      return `<tr class="${p.ignored?"ignored":""}">
-      <td><div class="pname">${esc(p.name)}</div><div class="vendor">${esc(p.vendor)}</div>${meta.length?`<div class="meta">${meta.join(" · ")}</div>`:""}</td>
+      <td><div class="pname">${esc(p.name)}</div><div class="vendor" data-vendor="${esc(p.vendor_key)}" title="Voir tous les plug-ins de cet éditeur">${esc(p.vendor||"Éditeur inconnu")}</div>${meta.length?`<div class="meta">${meta.join(" · ")}</div>`:""}</td>
       ${ms.map(m=>`<td>${cell(p,m)}</td>`).join("")}
       <td class="status s-${p.status}">${p.ignored?"Ignoré":statusText(p)}</td>
       <td><div class="acts">
@@ -1245,6 +1299,7 @@ function render(){
 
 document.addEventListener("click", async ev=>{
   const f=ev.target.closest("[data-filter]"); if(f){filter=f.dataset.filter;render();return;}
+  const v=ev.target.closest("[data-vendor]"); if(v){setVendor(v.dataset.vendor);return;}
   if(ev.target.id==="b-apply") return applyPending();
   const b=ev.target.closest("[data-act]"); if(!b) return;
   ev.preventDefault();
@@ -1295,6 +1350,7 @@ async function applyPending(){
   $("#dlg-body").innerHTML=h; dlg.showModal();
 }
 $("#q").addEventListener("input",e=>{query=e.target.value;render()});
+$("#vendor").addEventListener("change",e=>{vendor=e.target.value;render()});
 $("#b-scan").onclick=()=>act("scan",{},"Scan terminé.");
 $("#b-au").onclick=()=>act("reset_au",{},"Cache AU vidé : relance Logic pour revalider les plug-ins.");
 if(IN_APP) $("#b-quit").remove();  // dans l'app : ⌘Q
