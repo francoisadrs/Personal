@@ -1,0 +1,84 @@
+name: PluginSync app
+
+on:
+  push:
+    paths:
+      - "tools/pluginsync/**"
+      - ".github/workflows/pluginsync-app.yml"
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tests du moteur (Python d'Apple)
+        run: /usr/bin/python3 -m unittest discover -s tools/pluginsync/tests -v
+
+      - name: Corbeille réelle sur macOS
+        run: |
+          set -euo pipefail
+          PLUG="$HOME/Library/Audio/Plug-Ins/Components/CI Test.component"
+          mkdir -p "$PLUG/Contents"
+          /usr/bin/python3 - "$PLUG" <<'EOF'
+          import plistlib, sys
+          plistlib.dump({"CFBundleIdentifier": "ci.test", "CFBundleShortVersionString": "1.0",
+                         "AudioComponents": [{"name": "CI: CI Test"}]},
+                        open(sys.argv[1] + "/Contents/Info.plist", "wb"))
+          EOF
+          export PLUGINSYNC_HOME="$RUNNER_TEMP/cfg" PLUGINSYNC_DIR="$RUNNER_TEMP/sync"
+          /usr/bin/python3 tools/pluginsync/pluginsync.py status --all | tee status.txt
+          grep -q "CI Test" status.txt
+          /usr/bin/python3 tools/pluginsync/pluginsync.py uninstall "CI Test" --yes
+          test ! -e "$PLUG"
+          ls "$HOME/.Trash" 2>/dev/null | grep "CI Test" || echo "(Corbeille non listable ici)"
+          echo "✓ envoyé à la Corbeille"
+
+      - name: Construction de PluginSync.app
+        run: INSTALL=0 tools/pluginsync/app/build-app.sh
+
+      - name: Vérifications du bundle
+        working-directory: tools/pluginsync/app/build
+        run: |
+          set -euo pipefail
+          lipo -archs PluginSync.app/Contents/MacOS/PluginSync | tee archs.txt
+          grep -q arm64 archs.txt && grep -q x86_64 archs.txt
+          codesign --verify --strict --verbose=2 PluginSync.app
+          test -f PluginSync.app/Contents/Resources/AppIcon.icns
+          test -f PluginSync.app/Contents/Resources/pluginsync.py
+
+      - name: Lancement de l'app (fumée) + capture d'écran
+        working-directory: tools/pluginsync/app/build
+        run: |
+          set -uo pipefail
+          mkdir -p "$HOME/Library/Mobile Documents/com~apple~CloudDocs"
+          open PluginSync.app
+          for i in $(seq 1 30); do
+            pgrep -f "Resources/pluginsync.py ui" >/dev/null && break
+            sleep 1
+          done
+          pgrep -fl "Resources/pluginsync.py ui" || { echo "::error::le moteur n'a pas démarré"; exit 1; }
+          sleep 6
+          screencapture -x screenshot.png || echo "capture d'écran indisponible"
+          osascript -e 'quit app "PluginSync"' || pkill -f "PluginSync.app/Contents/MacOS/PluginSync"
+          sleep 4
+          if pgrep -f "Resources/pluginsync.py ui"; then echo "::error::moteur encore actif après fermeture"; exit 1; fi
+          echo "✓ l'app démarre et arrête proprement son moteur"
+
+      - name: Archive
+        working-directory: tools/pluginsync/app/build
+        run: ditto -c -k --keepParent PluginSync.app PluginSync.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PluginSync-app
+          path: tools/pluginsync/app/build/PluginSync.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot
+          path: tools/pluginsync/app/build/screenshot.png
+          if-no-files-found: ignore
